@@ -2,6 +2,7 @@
 #define KERNEL_LONGWAIT_H_
 
 #include <pthread.h>
+#include <sched.h>
 
 #include <atomic>
 #include <cstdint>
@@ -184,7 +185,8 @@ public:
 	LongWait(const char* kind, const void* object, const void* caller, uint64_t detail = 0)
 	    : m_kind(kind), m_object(object), m_caller(caller), m_detail(detail) {
 		if (Threshold() > 0.0) {
-			m_t0 = Now();
+			m_t0  = Now();
+			m_cpu = sched_getcpu();
 		}
 		if (WaitState::On()) {
 			m_ws      = true;
@@ -217,6 +219,7 @@ public:
 		slot.object = object;
 		slot.caller = caller;
 		std::memcpy(slot.thread, self, sizeof(slot.thread));
+		slot.tid = static_cast<int>(syscall(SYS_gettid));
 		slot.time.store(Now(), std::memory_order_release);
 		if (!Traced(object)) {
 			return;
@@ -237,7 +240,7 @@ public:
 		const double t1 = Now();
 		char         name[32] = "?";
 		pthread_getname_np(pthread_self(), name, sizeof(name));
-		if (t1 - m_t0 < Threshold() && !Traced(m_object) && !(t1 - m_t0 >= 0.0005 && WatchedThread(name))) {
+		if (t1 - m_t0 < Threshold() && !Traced(m_object) && !(t1 - m_t0 >= 0.0005 && (WatchedThread(name) || WatchedCpu(m_cpu)))) {
 			return;
 		}
 		char what[200] = "";
@@ -246,11 +249,12 @@ public:
 		} else if (const Signal& slot = Slot(m_object); slot.object == m_object) {
 			const double t = slot.time.load(std::memory_order_acquire);
 			if (t >= m_t0 && t <= t1) {
-				std::snprintf(what, sizeof(what), "signaled by %s caller %p at %.4f", slot.thread, slot.caller, t);
+				std::snprintf(what, sizeof(what), "signaled by %s tid %d caller %p at %.4f", slot.thread, slot.tid, slot.caller, t);
 			}
 		}
-		std::fprintf(stderr, "long wait: %s %.1f ms %.4f-%.4f thread %s object %p caller %p detail 0x%llx%s%s\n", m_kind,
-		             (t1 - m_t0) * 1e3, m_t0, t1, name, m_object, m_caller, static_cast<unsigned long long>(m_detail),
+		std::fprintf(stderr, "long wait: %s %.1f ms %.4f-%.4f thread %s tid %d cpu %d object %p caller %p detail 0x%llx%s%s\n", m_kind,
+		             (t1 - m_t0) * 1e3, m_t0, t1, name, static_cast<int>(syscall(SYS_gettid)), m_cpu, m_object, m_caller,
+		             static_cast<unsigned long long>(m_detail),
 		             what[0] != '\0' ? " " : "", what);
 	}
 
@@ -260,7 +264,17 @@ private:
 		const void*         object = nullptr;
 		const void*         caller = nullptr;
 		char                thread[32] {};
+		int                 tid = 0;
 	};
+	// KYTY_LONG_WAITS_CPU=<n>: waits that start on host CPU n are logged from 0.5 ms on (the title's main thread is
+	// alone on CPU 12). Needs KYTY_LONG_WAITS set (any threshold, e.g. 50) for the clock to be read.
+	static bool WatchedCpu(int cpu) {
+		static const int watched = [] {
+			const char* v = std::getenv("KYTY_LONG_WAITS_CPU");
+			return v != nullptr && *v != '\0' ? std::atoi(v) : -1;
+		}();
+		return watched >= 0 && cpu == watched;
+	}
 	// The calling thread's name, read again once a second (guest threads are named after they start).
 	static const char* ThreadName() {
 		thread_local char   name[32] = "?";
@@ -337,6 +351,7 @@ private:
 	const void* m_caller;
 	uint64_t    m_detail;
 	double      m_t0       = 0.0;
+	int         m_cpu      = -1;
 	Describe    m_describe = nullptr;
 	const void* m_arg      = nullptr;
 	bool           m_ws    = false;
