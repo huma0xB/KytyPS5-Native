@@ -27,6 +27,9 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <atomic>
 #include <bitset>
@@ -467,6 +470,8 @@ bool AuditOn() {
 	static const bool on = EnvOn("KYTY_NATIVE_GPU_AUDIT");
 	return on;
 }
+static std::atomic<int> g_trace_work_tid {0}; // kyty-gpu-work (FlipTrace)
+
 // Flips so far (ShadowFlipStats), for the records.
 std::atomic<uint64_t> g_audit_flip {0};
 // A buffer translated a second time is not counted again: LabelPipeline::Translate submits it whole after
@@ -1783,6 +1788,9 @@ public:
 	// frame, however far submission runs ahead of the display. Without such a release (a CPU flip), those since the last.
 	std::vector<FrameDraw> TakeFlipDraws(uint32_t ctx) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		return TakeFlipDrawsLocked(ctx);
+	}
+	std::vector<FrameDraw> TakeFlipDrawsLocked(uint32_t ctx) {
 		std::vector<FrameDraw>      out;
 		auto&                       slot = m_flip_draws[ctx & 0xffu];
 		if (slot.ctx == ctx) {
@@ -1797,7 +1805,10 @@ public:
 
 	// The color targets the DCBs bound since the last call, for the flip dump.
 	std::vector<RenderTargetInfo> TakeFrameTargets() {
-		std::lock_guard<std::mutex>   lock(m_mutex);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		return TakeFrameTargetsLocked();
+	}
+	std::vector<RenderTargetInfo> TakeFrameTargetsLocked() {
 		std::vector<RenderTargetInfo> out;
 		for (const auto& [addr, t]: m_frame_targets) {
 			out.push_back(t);
@@ -2771,6 +2782,10 @@ public:
 				trace_total += d;
 			}
 		} busy {m_busy_s, m_trace_busy_s, t_locked};
+		struct FlipsLeft { // (declared after the lock: runs under it)
+			Shadow* s;
+			~FlipsLeft() { s->DrainFlipStats(); }
+		} flips_left {this};
 		if (!m_initialized) {
 			Init();
 			m_initialized = true;
@@ -4101,6 +4116,7 @@ public:
 
 	// Display buffers are written by the GPU (often by compute through a descriptor the translator
 	// cannot see), so whatever is flipped is made resident; until then such writes land in the dummy.
+	std::array<std::atomic<uint64_t>, 16> m_flipped_known {}; // m_flipped's buffers, for KYTY_PRESENT_NOLOCK
 	void KeepResident(uint64_t addr, uint64_t size) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		// A display buffer carved at registration (ShadowCarveDisplayBuffer) is resident and exported already:
@@ -4109,8 +4125,29 @@ public:
 		if (m_gem != nullptr && m_gem->IsCarved(addr, size)) {
 			return;
 		}
+		if (PresentNoLock()) {
+			for (const auto& known: m_flipped_known) {
+				if (known.load(std::memory_order_acquire) == addr) {
+					return;
+				}
+			}
+		}
+		const double                 t_wait = NowSecShadow();
 		std::unique_lock<std::mutex> lock(m_mutex);
-		if (m_gem == nullptr || !m_flipped.insert(addr).second) {
+		NotePresentWait(t_wait);
+		if (m_gem == nullptr) {
+			return;
+		}
+		const bool first = m_flipped.insert(addr).second;
+		if (!first) {
+			for (auto& known: m_flipped_known) { // (all writers hold m_mutex; a buffer past the array keeps the lock's path)
+				if (const uint64_t k = known.load(std::memory_order_relaxed); k == addr) {
+					break;
+				} else if (k == 0) {
+					known.store(addr, std::memory_order_release);
+					break;
+				}
+			}
 			return;
 		}
 		// Making blocks exportable waits for an idle GPU, but a streamed DCB's CP waits for the worker's next
@@ -4796,7 +4833,7 @@ public:
 			                "idle_game_ms,idle_queue_ms,idle_translate_ms,idle_post_ms,idle_pump_ms,idle_flush_ms,idle_kernel_ms,clock_bad,"
 			                "idle_round_ms,idle_chunks_ms,idle_own_ms,idle_wait_xlate_ms,idle_wait_ioctl_ms,idle_wait_lock_ms,"
 			                "idle_wait_flatten_ms,idle_wait_pump_ms,idle_wait_submit_ms,idle_wait_job_ms,idle_wait_sleep_ms,idle_wait_other_ms,"
-			                "snd_main_conv_ms,snd_other_conv_ms,snd_main_wait_ms,snd_decode_ms,snd_conv_jobs\n");
+			                "snd_main_conv_ms,snd_other_conv_ms,snd_main_wait_ms,snd_decode_ms,snd_conv_jobs,work_run_ms,work_rq_ms\n");
 		} else {
 			std::fprintf(f, "%llu,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%.1f,%llu,%.1f,%llu,%llu,%llu,%.2f,%u,%.2f,%u,%.2f,%.2f,%llu,%ld,%ld,%ld,%ld,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,"
 			             "%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f",
@@ -4819,9 +4856,31 @@ public:
 			const uint64_t  snd[5] {Common::Sound::g_main_conv_ns.load(std::memory_order_relaxed), Common::Sound::g_other_conv_ns.load(std::memory_order_relaxed),
 			                        Common::Sound::g_main_wait_ns.load(std::memory_order_relaxed), Common::Sound::g_decode_ns.load(std::memory_order_relaxed),
 			                        Common::Sound::g_conv_jobs.load(std::memory_order_relaxed)};
-			std::fprintf(f, ",%.3f,%.3f,%.3f,%.3f,%llu\n", static_cast<double>(snd[0] - snd_prev[0]) / 1e6, static_cast<double>(snd[1] - snd_prev[1]) / 1e6,
+			// the PM4 worker since the last flip, from the kernel's schedstat: time it ran, and time it was ready
+			// to run with no CPU free (the share of the gfx ring's gaps that is waiting for a core, not work).
+			static int                work_fd = -1;
+			static unsigned long long work_prev[2] {};
+			unsigned long long        work_now[2] {work_prev[0], work_prev[1]};
+			if (const int tid = g_trace_work_tid.load(std::memory_order_acquire); tid > 0) {
+				if (work_fd < 0) {
+					char path[64];
+					std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
+					work_fd = open(path, O_RDONLY | O_CLOEXEC);
+				}
+				char          buf[96];
+				const ssize_t got = work_fd >= 0 ? pread(work_fd, buf, sizeof(buf) - 1, 0) : -1;
+				if (got > 0) {
+					buf[got] = '\0';
+					std::sscanf(buf, "%llu %llu", &work_now[0], &work_now[1]);
+				}
+			}
+			const double work_run_ms = work_prev[0] != 0 ? static_cast<double>(work_now[0] - work_prev[0]) / 1e6 : 0.0;
+			const double work_rq_ms  = work_prev[1] != 0 ? static_cast<double>(work_now[1] - work_prev[1]) / 1e6 : 0.0;
+			work_prev[0] = work_now[0];
+			work_prev[1] = work_now[1];
+			std::fprintf(f, ",%.3f,%.3f,%.3f,%.3f,%llu,%.3f,%.3f\n", static_cast<double>(snd[0] - snd_prev[0]) / 1e6, static_cast<double>(snd[1] - snd_prev[1]) / 1e6,
 			             static_cast<double>(snd[2] - snd_prev[2]) / 1e6, static_cast<double>(snd[3] - snd_prev[3]) / 1e6,
-			             static_cast<unsigned long long>(snd[4] - snd_prev[4]));
+			             static_cast<unsigned long long>(snd[4] - snd_prev[4]), work_run_ms, work_rq_ms);
 			std::copy(std::begin(snd), std::end(snd), std::begin(snd_prev));
 			if ((flip & 63u) == 0) {
 				std::fflush(f);
@@ -4878,9 +4937,79 @@ public:
 		m_trace_dcb_done.store(done, std::memory_order_relaxed);
 	}
 
+	// KYTY_PRESENT_NOLOCK=1: the thread that presents a flip does not wait for m_mutex, which Submit holds for a whole
+	// translation (2.5 ms a frame, over 8 at worst). The statistics are left for whoever holds or next takes the lock, with
+	// the time taken here; a display buffer made resident once is known without the lock. Off: as before, and the wait is
+	// counted either way ("[present-lock]", every 600 flips).
+	static bool PresentNoLock() {
+		static const bool on = EnvOn("KYTY_PRESENT_NOLOCK");
+		return on;
+	}
+	std::mutex                             m_flip_left_mutex;
+	std::vector<std::pair<double, double>> m_flips_left; // (time, present_s), oldest first
+	std::vector<uint32_t>                  m_flip_drops; // flips whose dump records go (their context)
+	std::atomic<uint32_t>                  m_flips_left_n {0}; // both lists' entries
+	std::atomic<uint64_t>                  m_present_wait_ns {0}, m_present_wait_max_ns {0}, m_present_waits_long {0};
+	void NotePresentWait(double t0) {
+		const auto ns = static_cast<uint64_t>(std::max(0.0, NowSecShadow() - t0) * 1e9);
+		m_present_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+		if (ns > 1000000) {
+			m_present_waits_long.fetch_add(1, std::memory_order_relaxed);
+		}
+		for (uint64_t m = m_present_wait_max_ns.load(std::memory_order_relaxed); ns > m && !m_present_wait_max_ns.compare_exchange_weak(m, ns);) {
+		}
+	}
+	void DrainFlipStats() { // (under m_mutex)
+		if (m_flips_left_n.load(std::memory_order_acquire) == 0) {
+			return;
+		}
+		std::vector<std::pair<double, double>> left;
+		std::vector<uint32_t>                  drops;
+		{
+			std::lock_guard<std::mutex> lock(m_flip_left_mutex);
+			left.swap(m_flips_left);
+			drops.swap(m_flip_drops);
+			m_flips_left_n.store(0, std::memory_order_release);
+		}
+		for (const uint32_t ctx: drops) {
+			(void)TakeFrameTargetsLocked();
+			(void)TakeFlipDrawsLocked(ctx);
+		}
+		for (const auto& [now, present_s]: left) {
+			FlipStatsLocked(now, present_s);
+		}
+	}
+	// The records a dump of this flip would have used, when it is not dumped (KYTY_PRESENT_NOLOCK).
+	void DropFlipRecords(uint32_t ctx) {
+		std::lock_guard<std::mutex> lock(m_flip_left_mutex);
+		m_flip_drops.push_back(ctx);
+		m_flips_left_n.fetch_add(1, std::memory_order_release);
+	}
 	void FlipStats(double present_s) {
-		std::lock_guard<std::mutex> lock(m_mutex);
 		const double now = NowSecShadow();
+		static std::atomic<uint32_t> n {0};
+		if (n.fetch_add(1, std::memory_order_relaxed) % 600u == 599u) {
+			std::fprintf(stderr, "[present-lock] 600 flips: waited %.2f ms in all, longest %.2f ms, %llu waits over 1 ms (KYTY_PRESENT_NOLOCK %d)\n",
+			             static_cast<double>(m_present_wait_ns.exchange(0)) * 1e-6, static_cast<double>(m_present_wait_max_ns.exchange(0)) * 1e-6,
+			             static_cast<unsigned long long>(m_present_waits_long.exchange(0)), PresentNoLock() ? 1 : 0);
+		}
+		if (PresentNoLock()) {
+			{
+				std::lock_guard<std::mutex> lock(m_flip_left_mutex);
+				m_flips_left.emplace_back(now, present_s);
+				m_flips_left_n.fetch_add(1, std::memory_order_release);
+			}
+			std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+			if (lock.owns_lock()) {
+				DrainFlipStats();
+			}
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_mutex);
+		NotePresentWait(now);
+		FlipStatsLocked(NowSecShadow(), present_s);
+	}
+	void FlipStatsLocked(double now, double present_s) { // (under m_mutex)
 		FlipTrace(now, present_s);
 		m_flips++;
 		m_present_s += present_s;
@@ -11396,6 +11525,7 @@ private:
 		std::thread([this] {
 			RunAtTopClock();
 			pthread_setname_np(pthread_self(), "kyty-gpu-work");
+			g_trace_work_tid.store(static_cast<int>(syscall(SYS_gettid)), std::memory_order_release); // flips.csv work_run_ms, work_rq_ms
 			if (EnvIs("KYTY_GPU_RT", "1")) {
 				Common::Thread::RunAsDevice("KYTY_GPU_RT", 20);
 			}
@@ -15062,8 +15192,14 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
 	}
 	auto take_draws = [flip_ctx]() { return Shadow::Instance().TakeFlipDraws(flip_ctx); };
 	if (!wanted) {
+		if (Shadow::PresentNoLock()) {
+			Shadow::Instance().DropFlipRecords(flip_ctx);
+			return;
+		}
+		const double t_wait = NowSecShadow();
 		(void)Shadow::Instance().TakeFrameTargets(); // keep only the dumped frame's targets
 		(void)take_draws();
+		Shadow::Instance().NotePresentWait(t_wait);
 		return;
 	}
 	if (demand_left > 0) {
