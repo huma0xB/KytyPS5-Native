@@ -2740,6 +2740,11 @@ void Presenter::Impl::Present() {
 // frame from earlier shifts back). Per frame 8 pixel rows are copied to a host buffer behind the frame's own copy and
 // reduced to 64 sums each once the GPU is done; one CSV line: n, seconds, frame serial, width, height, format, 512 sums.
 // Bounded: 8 host buffers of 8 rows, reused; a frame whose buffer is still being read is left out (counted).
+//
+// KYTY_PRESENT_DARK=<file> (light): one frame in three, one pixel in sixteen of those rows; written only when the
+// picture turns black or comes back (seconds, what, frame serial, brightest pixel in thousandths, how long it was
+// black), and one "vu" line every 10 s with the frames looked at. A black screen seen by the player and not here comes
+// after Kyty (compositor, link, television).
 class PresentSig {
 public:
 	static PresentSig& Get() {
@@ -2748,6 +2753,9 @@ public:
 	}
 	void Record(GraphicContext& ctx, CommandScheduler& scheduler, vk::CommandBuffer cmd, Presenter::Frame* f) {
 		if (m_file == nullptr || f == nullptr || f->blank || !f->image.image || f->serial == m_last_serial) {
+			return;
+		}
+		if (m_dark && f->serial < m_last_serial + 3u && f->serial > m_last_serial) {
 			return;
 		}
 		m_last_serial        = f->serial;
@@ -2840,6 +2848,16 @@ private:
 	};
 	std::deque<Pending> m_pending;
 	PresentSig() {
+		if (const char* path = std::getenv("KYTY_PRESENT_DARK"); path != nullptr && path[0] != '\0') {
+			m_file = std::fopen(path, "w");
+			m_dark = m_file != nullptr;
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_DARK: %s%s\n", path, m_dark ? "" : " (cannot open; off)");
+			if (m_dark) {
+				std::fprintf(m_file, "t_s,quoi,serie,max_pour_mille,noir_ms\n");
+				std::fflush(m_file);
+			}
+			return;
+		}
 		if (const char* path = std::getenv("KYTY_PRESENT_SIG"); path != nullptr && path[0] != '\0') {
 			m_file = std::fopen(path, "w");
 			std::fprintf(stderr, "presenter: KYTY_PRESENT_SIG: %s%s\n", path, m_file != nullptr ? "" : " (cannot open; off)");
@@ -2887,6 +2905,12 @@ private:
 				(void)device.invalidateMappedMemoryRanges(1, &range);
 			}
 			const bool ten = format == vk::Format::eA2B10G10R10UnormPack32 || format == vk::Format::eA2R10G10B10UnormPack32;
+			if (m_dark) {
+				WriteDark(static_cast<const uint8_t*>(m.value), t, serial, w, bpp, ten);
+				device.unmapMemory(s.memory);
+				s.busy.store(false, std::memory_order_release);
+				return;
+			}
 			std::fprintf(m_file, "%llu,%.6f,%llu,%u,%u,%d", static_cast<unsigned long long>(n), t, static_cast<unsigned long long>(serial), w, h,
 			             static_cast<int>(format));
 			const auto* p = static_cast<const uint8_t*>(m.value);
@@ -2914,6 +2938,46 @@ private:
 		}
 		s.busy.store(false, std::memory_order_release);
 	}
+	void WriteDark(const uint8_t* p, double t, uint64_t serial, uint32_t w, uint32_t bpp, bool ten) {
+		uint32_t top = 0; // brightest channel sampled, in thousandths of full scale (half floats: of 1.0)
+		for (uint32_t r = 0; r < kRows; r++) {
+			const uint8_t* row = p + static_cast<uint64_t>(r) * w * bpp;
+			for (uint32_t x = 8; x < w; x += 16) {
+				if (bpp == 8u) {
+					uint16_t c[3];
+					std::memcpy(c, row + 8ull * x, sizeof(c));
+					for (const uint16_t v: c) {
+						top = std::max(top, (v & 0x8000u) != 0 ? 0u : std::min(1000u, static_cast<uint32_t>(v) * 1000u / 0x3c00u));
+					}
+				} else {
+					uint32_t v;
+					std::memcpy(&v, row + 4ull * x, sizeof(v));
+					const uint32_t bits = ten ? 10u : 8u, mask = (1u << bits) - 1u;
+					top = std::max(top, std::max({v & mask, (v >> bits) & mask, (v >> (2u * bits)) & mask}) * 1000u / mask);
+				}
+			}
+		}
+		m_seen++;
+		const bool black = top <= 20u;
+		if (black != m_black) {
+			std::fprintf(m_file, "%.3f,%s,%llu,%u,%.0f\n", t, black ? "noir" : "retour", static_cast<unsigned long long>(serial), top,
+			             black ? 0.0 : (t - m_black_since) * 1e3);
+			std::fflush(m_file);
+			m_black       = black;
+			m_black_since = t;
+		}
+		m_top = std::max(m_top, top);
+		if (t - m_seen_since >= 10.0) {
+			std::fprintf(m_file, "%.3f,vu %u,%llu,%u,0\n", t, m_seen, static_cast<unsigned long long>(serial), m_top);
+			std::fflush(m_file);
+			m_seen       = 0;
+			m_top        = 0;
+			m_seen_since = t;
+		}
+	}
+	bool     m_dark = false, m_black = false;
+	double   m_black_since = 0.0, m_seen_since = 0.0;
+	uint32_t m_seen = 0, m_top = 0;
 	std::FILE*          m_file = nullptr;
 	std::array<Slot, 8> m_slots {};
 	uint64_t            m_next = 0, m_n = 0, m_left_out = 0, m_last_serial = ~0ull;
