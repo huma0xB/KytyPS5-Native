@@ -1,3 +1,4 @@
+#include "graphics/presentation/menuShm.h"
 #include "graphics/presentation/systemOverlay.h"
 
 #include "common/appOverlay.h"
@@ -759,6 +760,14 @@ void ShutdownSystemOverlayInput() {
 	g_input_window = nullptr;
 }
 
+bool SteadyOverlayWanted() noexcept {
+	static const bool menu = std::getenv("KYTY_MENU_OVERLAY") != nullptr;
+	if (menu) {
+		MenuShmReader::Get().Start();
+	}
+	return PerformanceOverlayEnabled() || (menu && MenuShmReader::Get().Visible());
+}
+
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto core   = CoreIme::GetVisualState();
 	const auto dialog = DialogIme::GetVisualState();
@@ -943,7 +952,7 @@ struct SystemOverlay::Impl {
 		Clock::time_point born;
 	};
 
-	explicit Impl(GraphicContext& context): graphics(context) {}
+	explicit Impl(GraphicContext& context): graphics(context), menu_shm(context) {}
 
 	~Impl() {
 		if (trophy_sound_stream != nullptr) {
@@ -1937,7 +1946,7 @@ struct SystemOverlay::Impl {
 		GameMenuTick();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() &&
+		    !GetHostInputTouchPadVisualState().enabled && !SteadyOverlayWanted() && !GameMenuOpen() &&
 		    !GameMenuWantsFrame()) {
 			return false;
 		}
@@ -1969,6 +1978,7 @@ struct SystemOverlay::Impl {
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
 		TvOnly::NewFrame();
+		menu_shm.Prepare(frame_extent);
 		DrawSplash(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
 		GetOverlaySnapshot(&snapshot);
@@ -1993,6 +2003,8 @@ struct SystemOverlay::Impl {
 				image->Upload(command);
 			}
 		}
+		menu_shm.Record(command);
+		menu_shm.NextFrame();
 		vk::RenderingAttachmentInfo color {};
 		color.sType       = vk::StructureType::eRenderingAttachmentInfo;
 		color.imageView   = target;
@@ -2146,11 +2158,13 @@ struct SystemOverlay::Impl {
 		}
 		ImGui::SetCurrentContext(imgui_context);
 		splash_dds = {};
+		menu_shm.Release();
 		ImGui_ImplVulkan_Shutdown();
 		vulkan_initialized = false;
 	}
 
 	GraphicContext&                       graphics;
+	MenuShmLayer                          menu_shm;
 	ImGuiContext*                         imgui_context      = nullptr;
 	ImGuiContext*                         headset_context    = nullptr; // EnsureHeadsetBackend
 	bool                                  vulkan_initialized = false;

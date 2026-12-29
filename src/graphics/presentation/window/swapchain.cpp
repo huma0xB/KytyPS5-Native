@@ -2141,7 +2141,7 @@ void Presenter::Impl::Present() {
 		// Some window systems keep presenting an old swapchain after a resize.
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
-	const bool overlay_wanted = overlay_visual.active || PerformanceOverlayEnabled();
+	const bool overlay_wanted = overlay_visual.active || SteadyOverlayWanted();
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		if (swapchain.ImageCount() == 0) {
 			return;
@@ -2495,7 +2495,7 @@ void Presenter::Impl::DrawWanted() {
 				return;
 			}
 		}
-		const bool overlay_wanted = PerformanceOverlayEnabled();
+		const bool overlay_wanted = SteadyOverlayWanted();
 		const auto tick           = Draw(&frame, overlay_wanted, again);
 		frame.present_tick        = tick;
 		if (layers[1].frame != nullptr) {
@@ -2644,7 +2644,7 @@ void Presenter::Impl::DrawRealAhead(Frame& real) {
 			ok = false; // (a failed acquire is handled by the Present at the frame's time)
 		}
 		if (ok) {
-			const bool overlay_wanted = PerformanceOverlayEnabled();
+			const bool overlay_wanted = SteadyOverlayWanted();
 			const auto tick           = Draw(&real, overlay_wanted, again);
 			real.present_tick         = tick;
 			if (layers[1].frame != nullptr) {
@@ -2689,7 +2689,7 @@ void Presenter::MaintainDirect() {
 	constexpr uint32_t kStreak = 30;
 	auto&              impl    = *m_impl;
 	if (impl.direct == nullptr || impl.direct_streak.load(std::memory_order_relaxed) < kStreak ||
-	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || PerformanceOverlayEnabled()) {
+	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || SteadyOverlayWanted()) {
 		return;
 	}
 	Common::LockGuard lock(impl.present_mutex);

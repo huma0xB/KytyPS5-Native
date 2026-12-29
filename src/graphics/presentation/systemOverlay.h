@@ -29,6 +29,9 @@ struct SystemOverlayVisualState {
 void                     InitializeSplashScreen(const std::filesystem::path& sce_sys,
                                                 const std::filesystem::path& overlay = {});
 void                     HideSplashScreen();
+// Drawn into every frame while it lasts, without asking for frames of its own: the performance figures, and the picture
+// of a game menu (menuShm.h, KYTY_MENU_OVERLAY).
+[[nodiscard]] bool       SteadyOverlayWanted() noexcept;
 void                     InitializeSystemOverlayInput(SDL_Window* window);
 void                     ShutdownSystemOverlayInput();
 bool                     ProcessSystemOverlayInput(const SDL_Event& event);
