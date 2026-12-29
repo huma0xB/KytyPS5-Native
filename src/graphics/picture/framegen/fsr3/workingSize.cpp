@@ -1,5 +1,7 @@
 #include "graphics/picture/framegen/fsr3/workingSize.h"
 
+#include <cstdlib>
+
 #include "graphics/picture/framegen/fsr3/generatorRules.h"
 
 namespace Picture::FrameGen::Fsr3 {
@@ -58,7 +60,16 @@ void WorkingSize::Close(vk::CommandBuffer command, const Target& to) {
 	Barrier(command, output.Get(), L::eGeneral, L::eTransferSrcOptimal, kShaderWrite, kCopyRead);
 	output.layout = L::eTransferSrcOptimal;
 	Barrier(command, to.image, L::eGeneral, L::eTransferDstOptimal, kAny, kCopyWrite);
-	Blit(command, output.Get(), output.Extent(), to.image, to.extent);
+	// KYTY_FRAMEGEN_WORKING_EXACT=1: a whole-number scale copies each pixel as a block. For a window of the working size (a 4K title
+	// shown at 1080p): the present pass averages each block back to that very pixel, where a linear scale up and down would
+	// leave the generated frames softer than the real ones.
+	static const bool exact = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_WORKING_EXACT");
+		return v != nullptr && v[0] == '1';
+	}();
+	const vk::Extent2D size  = output.Extent();
+	const bool         whole = size.width != 0 && size.height != 0 && to.extent.width % size.width == 0 && to.extent.height % size.height == 0;
+	Blit(command, output.Get(), size, to.image, to.extent, exact && whole ? vk::Filter::eNearest : vk::Filter::eLinear);
 	Barrier(command, to.image, L::eTransferDstOptimal, L::eGeneral, kCopyWrite, kAny);
 }
 
